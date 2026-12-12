@@ -1,0 +1,24 @@
+const fs=require('fs'),vm=require('vm'),assert=require('assert');
+const elements=new Map();function element(){return {style:{},classList:{toggle(){}},addEventListener(){},append(){},appendChild(){},remove(){},querySelectorAll(){return []},getContext(){return new Proxy({},{get:()=>()=>{}})},showModal(){this.open=true},close(){this.open=false},click(){},elements:{},dataset:{}}}
+const ctx={console,Math,Date,Map,Set,Array,Object,JSON,Number,String,RegExp,Error,Uint8Array,Uint16Array,Uint32Array,Int32Array,Float32Array,Float64Array,ArrayBuffer,performance:{now:()=>0},setTimeout,clearTimeout,innerWidth:1440,innerHeight:1000,devicePixelRatio:1,requestAnimationFrame(){},addEventListener(){},localStorage:{getItem(){return null},setItem(){}},Image:class{},URL,Blob,document:{hidden:false,querySelector(s){if(!elements.has(s))elements.set(s,element());return elements.get(s)},createElement:element}};ctx.window=ctx;vm.createContext(ctx);let root=require('path').resolve(__dirname,'..');vm.runInContext(fs.readFileSync(root+'/libs/three.js','utf8'),ctx);vm.runInContext(fs.readFileSync(root+'/js/storage.js','utf8'),ctx);vm.runInContext(fs.readFileSync(root+'/js/wallet.js','utf8'),ctx);ctx.THREE.WebGLRenderer=class{constructor(){this.domElement=element();this.shadowMap={};this.info={render:{calls:0}}}setPixelRatio(){}setSize(){}render(){}};
+let seed=Number(process.env.SEED)||42;ctx.Math=Object.create(Math);ctx.Math.random=()=>{seed=(Math.imul(1664525,seed)+1013904223)>>>0;return seed/4294967296};
+let src=fs.readFileSync(root+'/js/main.js','utf8').replace('window.BibiArcade={', 'window.BibiArcade={npcs:()=>npcs,blocked,updateNPC,rebuild,setQuality:q=>{data.npcConfig.quality=q;rebuild()},route,startWalk,');
+vm.runInContext(src,ctx);const api=ctx.BibiArcade;
+for(const quality of ['low','medium','high']){
+ api.setQuality(quality);let ns=api.npcs(),distance=ns.map(()=>0),last=ns.map(n=>n.g.position.clone()),maxStall=ns.map(()=>0),stall=ns.map(()=>0),inactive=ns.map(()=>0),maxInactive=ns.map(()=>0),minGap=Infinity,played=new Set,walked=new Set;
+ for(let frame=0;frame<30*180;frame++){
+  for(let n of ns)api.updateNPC(n,1/30,frame/30);
+  for(let i=0;i<ns.length;i++){let n=ns[i],d=Math.hypot(n.g.position.x-last[i].x,n.g.position.z-last[i].z);distance[i]+=d;inactive[i]=d<.001?inactive[i]+1/30:0;maxInactive[i]=Math.max(maxInactive[i],inactive[i]);last[i].copy(n.g.position);if(n.state==='PLAY')played.add(i);if(d>.001)walked.add(i);stall[i]=n.state==='WALK'&&d<.001?stall[i]+1/30:0;maxStall[i]=Math.max(maxStall[i],stall[i]);assert(!api.blocked(n.g.position.x,n.g.position.z),'NPC walked into furniture');for(let j=0;j<i;j++)minGap=Math.min(minGap,Math.hypot(n.g.position.x-ns[j].g.position.x,n.g.position.z-ns[j].g.position.z));}
+ }
+ console.log(JSON.stringify({quality,count:ns.length,minGap,minDistance:Math.min(...distance),maxInactive:Math.max(...maxInactive),maxStall:Math.max(...maxStall),played:played.size,walked:walked.size}));assert(Math.max(...maxInactive)<25,'NPC idle or blocked too long');assert(minGap>.50,'NPC overlap');assert(Math.min(...distance)>5,'NPC failed to move during 3-minute simulation');assert(Math.max(...maxStall)<5,'NPC remained blocked for 5 seconds');assert(played.size>=ns.length*.5,'too few NPCs reached cabinets');
+}
+console.log('PASS: 3-minute crowd simulations, furniture avoidance, body spacing, locomotion recovery and cabinet arrival. Renderer stubbed.');
+
+// Regression: opposing visitors must pass instead of stopping face to face.
+api.setQuality('low');let pair=api.npcs();pair.splice(2);pair[0].g.position.set(0,0,5);pair[1].g.position.set(0,0,3.5);pair.forEach(n=>{n.destination=null;n.machine=null;n.state='IDLE'});
+assert(api.startWalk(pair[0],new ctx.THREE.Vector3(0,0,2),'REST'));assert(api.startWalk(pair[1],new ctx.THREE.Vector3(0,0,6),'REST'));
+let reached=[false,false];for(let f=0;f<360;f++){pair.forEach((n,i)=>{api.updateNPC(n,1/30,f/30);if(i===0?n.g.position.z<2.1:n.g.position.z>5.9)reached[i]=true});assert(Math.hypot(pair[0].g.position.x-pair[1].g.position.x,pair[0].g.position.z-pair[1].g.position.z)>.50)}assert(reached.every(Boolean),'Head-on traffic did not pass');
+// Regression: offset side-by-side positions in a narrow aisle cannot both snap
+// to the centre grid node. They must escape along the aisle and keep moving.
+api.setQuality('low');pair=api.npcs();pair.splice(2);pair[0].g.position.set(-.18,0,2.93);pair[1].g.position.set(.34,0,2.87);pair.forEach(n=>{n.destination=null;n.machine=null;n.state='IDLE';n.timer=0});let travelled=[0,0],positions=pair.map(n=>n.g.position.clone());for(let f=0;f<900;f++)pair.forEach((n,i)=>{api.updateNPC(n,1/30,f/30);travelled[i]+=Math.hypot(n.g.position.x-positions[i].x,n.g.position.z-positions[i].z);positions[i].copy(n.g.position)});assert(travelled.every(d=>d>2),'Offset visitors never escaped grid deadlock');
+console.log('PASS: head-on passing and off-grid narrow-aisle recovery.');

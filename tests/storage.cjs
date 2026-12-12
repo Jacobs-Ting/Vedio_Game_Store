@@ -1,0 +1,38 @@
+const fs=require('fs'),vm=require('vm'),assert=require('assert'),path=require('path');
+const clone=o=>o===undefined?undefined:JSON.parse(JSON.stringify(o));
+function environment({quota=false,denied=false,abort=false}={}){
+ const local=new Map,records=new Map;let settings={quota,denied,abort};
+ const localStorage={getItem:k=>{if(settings.denied)throw Error('SecurityError');return local.get(k)||null},setItem(k,v){if(settings.quota||settings.denied)throw Error('QuotaExceededError');local.set(k,v)}};
+ const makeDB=records=>({createObjectStore(){},close(){},transaction(){let tx={error:Error('Transaction failed'),objectStore:()=>({get(k){let req={};queueMicrotask(()=>{req.result=clone(records.get(k));req.onsuccess?.()});return req},put(value,key){queueMicrotask(()=>{if(settings.abort)tx.onabort?.();else{records.set(key,clone(value));tx.oncomplete?.()}})}})};return tx}});
+ const wallets=new Map;const indexedDB={open(name){let req={};queueMicrotask(()=>{if(settings.denied){req.error=Error('Denied');req.onerror?.();return}if(!wallets.has(name))wallets.set(name,new Map);req.result=makeDB(name==='bibi-arcade-store'?records:wallets.get(name));req.onupgradeneeded?.();req.onsuccess?.()});return req}};
+ return {localStorage,indexedDB,local,records,settings};
+}
+const root=path.resolve(__dirname,'..'),context={window:{},console,Date,Promise,JSON,Error};vm.createContext(context);vm.runInContext(fs.readFileSync(root+'/js/storage.js','utf8'),context);const create=context.window.createArcadeStore;
+const valid=d=>{assert.equal(d.schemaVersion,1);assert(Array.isArray(d.arcadeMachines));return d},shop=title=>({schemaVersion:1,arcadeMachines:[{id:'arcade_2',title,url:'https://example.com/game/',cover:'data:image/png;base64,'+'A'.repeat(6*1024*1024)}]});
+(async()=>{
+ let env=environment({quota:true}),store=create(env),data=shop('叢林射擊');assert((await store.save(data)).ok);assert.equal(env.local.size,0);let fresh=create(env);assert.deepEqual((await fresh.load(valid)).record.data,data,'Full cover and game survive quota failure + reload through IndexedDB');
+ let old=shop('舊資料'),latest=shop('新版遊戲');env=environment();env.local.set('bibi-arcade-v1',JSON.stringify(old));store=create(env);assert.deepEqual(store.readLocal(valid).record.data,old);await store.save(latest);assert.deepEqual((await create(env).load(valid)).record.data,latest);
+ await Promise.all([store.save(shop('版本A')),store.save(shop('版本B'))]);assert.equal((await create(env).load(valid)).record.data.arcadeMachines[0].title,'版本B','Queued commits retain newest edit');
+ env.settings.abort=true;assert((await store.save(shop('本地備援'))).ok,'LocalStorage is a valid fallback');assert.equal((await create(env).load(valid)).record.data.arcadeMachines[0].title,'本地備援');
+ env.settings.quota=true;assert.equal((await store.save(shop('不可保存'))).ok,false,'Failed saves must never report success');assert.equal((await create(env).load(valid)).record.data.arcadeMachines[0].title,'本地備援','Failed save preserves previous snapshot');
+ env=environment({denied:true});assert.equal((await create(env).save(shop('拒絕'))).ok,false);assert.equal((await create(env).load(valid)).record,null);
+ env=environment();env.local.set('bibi-arcade-v1',JSON.stringify(old));env.records.set('current',{updatedAt:999,data:{schemaVersion:900}});let recovered=await create(env).load(valid);assert(recovered.rejected);assert.deepEqual(recovered.record.data,old,'Corrupt new snapshot must not discard valid fallback');
+
+ async function boot(environment){
+ const elements=new Map;function element(){return {style:{},classList:{toggle(){}},addEventListener(){},append(){},remove(){},querySelectorAll(){return []},getContext(){return new Proxy({},{get:()=>()=>{}})},showModal(){this.open=true},close(){this.open=false},click(){},elements:{},dataset:{}}}
+ let ctx={console,Math,Date,Map,Set,Array,Object,JSON,Number,String,RegExp,Error,Uint8Array,Uint16Array,Uint32Array,Int32Array,Float32Array,Float64Array,ArrayBuffer,performance:{now:()=>0},setTimeout:()=>0,clearTimeout(){},innerWidth:1440,innerHeight:1000,devicePixelRatio:1,requestAnimationFrame(){},addEventListener(){},localStorage:environment.localStorage,indexedDB:environment.indexedDB,Image:class{},URL,Blob,document:{hidden:false,querySelector(id){if(!elements.has(id))elements.set(id,element());return elements.get(id)},createElement:element}};ctx.window=ctx;vm.createContext(ctx);vm.runInContext(fs.readFileSync(root+'/libs/three.js','utf8'),ctx);ctx.THREE.WebGLRenderer=class{constructor(){this.domElement=element();this.shadowMap={};this.info={render:{calls:0}}}setPixelRatio(){}setSize(){}render(){}};
+ vm.runInContext(fs.readFileSync(root+'/js/storage.js','utf8'),ctx);vm.runInContext(fs.readFileSync(root+'/js/wallet.js','utf8'),ctx);vm.runInContext(fs.readFileSync(root+'/js/main.js','utf8').replace('window.BibiArcade={','window.BibiArcade={save,launch,details,setData:d=>{data=d},'),ctx);await ctx.BibiArcade.ready;return {api:ctx.BibiArcade,elements,ctx};
+ }
+ env=environment({quota:true});let first=await boot(env),edited=first.api.getData();edited.arcadeMachines[2].title='叢林射擊';edited.arcadeMachines[2].url='https://example.com/jungle';edited.arcadeMachines[2].cover=shop('').arcadeMachines[0].cover;first.api.setData(edited);assert(await first.api.save());let second=await boot(env);assert.equal(second.api.getData().arcadeMachines[2].title,'叢林射擊');assert.equal(second.api.getData().arcadeMachines[2].url,'https://example.com/jungle');assert.equal(second.api.getData().arcadeMachines[2].cover,edited.arcadeMachines[2].cover);
+ env.settings.abort=true;env.settings.quota=true;assert.equal(await second.api.save(),false);assert(second.elements.get('#saveState').textContent.includes('尚未保存'));
+
+ env=environment();let app=await boot(env),game=app.api.getData().arcadeMachines[2];game.url='https://example.com/game';let navigated=[],closed=0;app.ctx.open=()=>({location:{replace:url=>navigated.push(url)},close:()=>closed++});
+ await Promise.all([app.api.launch(game),app.api.launch(game)]);assert.equal(navigated.length,1,'Double click launches once');assert.equal(app.api.getWallet().balance,100-game.coinCost);assert.equal((await boot(env)).api.getWallet().balance,100-game.coinCost,'Spent tokens survive full app reload');
+ let funds=app.api.getWallet().balance;app.ctx.open=()=>null;await app.api.launch(game);assert.equal(app.api.getWallet().balance,funds,'Blocked popup is free');app.ctx.open=()=>({location:{replace:()=>{throw Error('Navigation failed')}},close:()=>closed++});await app.api.launch(game);assert.equal(app.api.getWallet().balance,funds,'Navigation exception refunds payment');
+ await app.api.launch({...game,url:'javascript:alert(1)'});assert.equal(app.api.getWallet().balance,funds,'Invalid links are free');
+ await app.api.launch({...game,launchMode:'iframe'});assert.equal(app.api.getWallet().balance,funds-game.coinCost,'Embedded play also costs tokens');
+ let bad=app.api.getData();bad.arcadeMachines[0].coinCost=6;assert.throws(()=>app.api.validate(bad));delete bad.arcadeMachines[0].coinCost;app.api.validate(bad);assert.equal(bad.arcadeMachines[0].coinCost,5,'Old configurations gain a default price');
+ console.log('PASS: app coin charging, refresh balance, double-click guard, popup-block safety, refund, iframe charging and old price migration.');
+ console.log('PASS: actual app save/reload retains edited machine title, URL and large cover; failure stays visibly unsaved.');
+ console.log('PASS: large-cover refresh recovery, LocalStorage quota, legacy migration, newest-save ordering, transaction failure, denied storage and invalid-snapshot fallback.');
+})().catch(error=>{console.error(error);process.exitCode=1});
